@@ -171,16 +171,16 @@ func TestAuthConfigConditionsPartiallyLinkedHostsPending(t *testing.T) {
 	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionTrue))
 }
 
-// HYPERFLEET-1537: an AuthConfig Authorino rejected (Ready=False with
-// reason Invalid, e.g. an issuer URL that passed CR validation) surfaces as
-// Degraded naming the gateway, not a silent failure.
+// HYPERFLEET-1537: an AuthConfig Authorino rejected during translation
+// (Ready=False with reason Invalid) surfaces as Degraded naming the gateway,
+// not a silent failure.
 func TestAuthConfigConditionsRejectedIsDegraded(t *testing.T) {
 	g := NewWithT(t)
 
 	obj := authConfigObject(t,
 		[]string{testGatewayHost},
 		[]string{testGatewayHost},
-		authorinoCondition("Ready", "False", "Invalid", "invalid OIDC issuer URL"),
+		authorinoCondition("Ready", "False", "Invalid", "failed to translate authconfig: invalid host pattern"),
 		authorinoCondition("Available", "False", "HostsNotLinked", ""),
 	)
 
@@ -188,7 +188,7 @@ func TestAuthConfigConditionsRejectedIsDegraded(t *testing.T) {
 	available := conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable)
 	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
 	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonAuthConfigInvalid))
-	g.Expect(available.Message).To(ContainSubstring("invalid OIDC issuer URL"))
+	g.Expect(available.Message).To(ContainSubstring("invalid host pattern"))
 
 	degraded := conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded)
 	g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))

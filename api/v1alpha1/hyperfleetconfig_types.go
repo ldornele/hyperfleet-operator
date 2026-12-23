@@ -145,8 +145,8 @@ const (
 	// installer or manager restart (HYPERFLEET-1537).
 	ReasonGatewayInvalid = "GatewayInvalid"
 	// ReasonAuthConfigInvalid: Degraded=True — Authorino rejected the AuthConfig
-	// rendered from spec.authentication, e.g. an issuer URL that passes CR
-	// validation but fails Authorino's own (HYPERFLEET-1537).
+	// rendered from spec.authentication during translation of the resource; the
+	// message carries Authorino's detail (HYPERFLEET-1537).
 	ReasonAuthConfigInvalid = "AuthConfigInvalid"
 	// ReasonAuthConfigNotReady: Available=False / Progressing=True — the
 	// AuthConfig is applied but Authorino has not reported it ready yet;

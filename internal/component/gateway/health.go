@@ -72,13 +72,14 @@ func AuthConfigConditions(authConfig client.Object) []metav1.Condition {
 
 // authConfigState reports the Authorino AuthConfig's readiness tri-state.
 // Readiness requires all spec hosts linked (order-insensitively) and both
-// conditions True. Rejection is Authorino's reason "Invalid" (the resource
-// failed its validation, e.g. an issuer URL that passed CR validation);
-// Authorino also writes Ready=False with reason "HostsNotLinked" while hosts
-// are still linking (v0.28 status updater), which is pending, not rejection.
-// Authorino v0.28 exposes no observedGeneration, so generation freshness
-// cannot be claimed. Unreadable or absent fields read as absent, keeping the
-// verdict pending rather than failing on malformed status.
+// conditions True. Rejection is Authorino's reason "Invalid": Authorino
+// failed to translate the resource (v0.28 auth config controller) and
+// reports the error as the condition message. Authorino also writes
+// Ready=False with reason "HostsNotLinked" while hosts are still linking,
+// which is pending, not rejection. Authorino v0.28 exposes no
+// observedGeneration, so generation freshness cannot be claimed. Unreadable
+// or absent fields read as absent, keeping the verdict pending rather than
+// failing on malformed status.
 func authConfigState(u *unstructured.Unstructured) (ready, rejected bool, detail string) {
 	conditions, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
 	hosts, _, _ := unstructured.NestedStringSlice(u.Object, "spec", "hosts")
