@@ -272,7 +272,7 @@ func TestGatewayConditionsTransientProgrammedReasonPending(t *testing.T) {
 
 // Accepted but Programmed=False at the current generation for a terminal
 // reason: Envoy Gateway evaluated the desired state and cannot serve it —
-// degraded, naming the prerequisite action.
+// degraded, naming the spec as the problem.
 func TestGatewayConditionsNotProgrammableIsDegraded(t *testing.T) {
 	g := NewWithT(t)
 
@@ -284,12 +284,12 @@ func TestGatewayConditionsNotProgrammableIsDegraded(t *testing.T) {
 	conds := GatewayConditions(obj)
 	available := conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable)
 	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
-	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing))
+	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayInvalid))
 	g.Expect(available.Message).To(ContainSubstring("no usable addresses"))
 
 	degraded := conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded)
 	g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
-	g.Expect(degraded.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing))
+	g.Expect(degraded.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayInvalid))
 }
 
 // Accepted=False at the current generation: Envoy Gateway rejects the
@@ -304,12 +304,12 @@ func TestGatewayConditionsNotAcceptedIsDegraded(t *testing.T) {
 	conds := GatewayConditions(obj)
 	available := conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable)
 	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
-	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing))
+	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayInvalid))
 	g.Expect(available.Message).To(ContainSubstring("unsupported protocol"))
 
 	degraded := conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded)
 	g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
-	g.Expect(degraded.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing))
+	g.Expect(degraded.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayInvalid))
 }
 
 // A stale Programmable=False condition from a previous generation is not a
@@ -320,6 +320,22 @@ func TestGatewayConditionsStaleProgrammedConditionIsPending(t *testing.T) {
 	obj := gatewayObject(t,
 		gatewayAPICondition("Accepted", "True", 2, "Accepted", ""),
 		gatewayAPICondition("Programmed", "False", 1, "AddressNotUsable", "stale failure"),
+	)
+
+	conds := GatewayConditions(obj)
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayNotReady))
+}
+
+// A terminal Programmed=False at the current generation does not degrade
+// when acceptance is stale: a previous-generation Accepted=True is not a
+// current verdict, so the verdict stays pending.
+func TestGatewayConditionsStaleAcceptedWithTerminalProgrammedPending(t *testing.T) {
+	g := NewWithT(t)
+
+	obj := gatewayObject(t,
+		gatewayAPICondition("Accepted", "True", 1, "Accepted", ""),
+		gatewayAPICondition("Programmed", "False", 2, "AddressNotUsable", "no usable addresses"),
 	)
 
 	conds := GatewayConditions(obj)

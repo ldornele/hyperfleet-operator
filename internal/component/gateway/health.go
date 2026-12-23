@@ -138,24 +138,24 @@ func GatewayConditions(gateway client.Object) []metav1.Condition {
 		// Envoy Gateway evaluated the current spec and rejects the Gateway,
 		// e.g. an unsupported listener or protocol.
 		return []metav1.Condition{
-			unavailable(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing,
+			unavailable(hyperfleetv1alpha1.ReasonGatewayInvalid,
 				"Envoy Gateway rejected the gateway: "+messageOf(accepted)),
 			progressingComplete(),
-			degraded(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing,
+			degraded(hyperfleetv1alpha1.ReasonGatewayInvalid,
 				"the gateway is not accepted by Envoy Gateway; check the Gateway spec and the Envoy Gateway controller: "+messageOf(accepted)),
 		}
-	case statusOf(accepted) == metav1.ConditionTrue && programmed != nil &&
-		statusOf(programmed) == metav1.ConditionFalse && currentGeneration(u, programmed) &&
-		isTerminalProgrammed(reasonOf(programmed)):
+	case statusOf(accepted) == metav1.ConditionTrue && currentGeneration(u, accepted) &&
+		programmed != nil && statusOf(programmed) == metav1.ConditionFalse &&
+		currentGeneration(u, programmed) && isTerminalProgrammed(reasonOf(programmed)):
 		// Accepted at the current generation but not programmable for a
 		// terminal reason: Envoy Gateway evaluated the desired state and
 		// cannot program it.
 		return []metav1.Condition{
-			unavailable(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing,
+			unavailable(hyperfleetv1alpha1.ReasonGatewayInvalid,
 				"Envoy Gateway cannot program the gateway: "+messageOf(programmed)),
 			progressingComplete(),
-			degraded(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing,
-				"the gateway is accepted but not programmable; check the Envoy Gateway controller and its prerequisites: "+messageOf(programmed)),
+			degraded(hyperfleetv1alpha1.ReasonGatewayInvalid,
+				"the gateway is accepted but not programmable; check the Gateway spec and the Envoy Gateway controller: "+messageOf(programmed)),
 		}
 	default:
 		return pendingConditions(hyperfleetv1alpha1.ReasonGatewayNotReady,

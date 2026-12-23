@@ -138,6 +138,12 @@ const (
 	// manager was started without the gateway watches. The message names the
 	// required installer or manager restart (HYPERFLEET-1537).
 	ReasonGatewayPrerequisiteMissing = "GatewayPrerequisiteMissing"
+	// ReasonGatewayInvalid: Degraded=True — Envoy Gateway evaluated the
+	// current Gateway spec and rejects it (Accepted=False), or cannot program
+	// it for a terminal reason; the message carries Envoy Gateway's detail.
+	// Distinct from ReasonGatewayPrerequisiteMissing, which names a missing
+	// installer or manager restart (HYPERFLEET-1537).
+	ReasonGatewayInvalid = "GatewayInvalid"
 	// ReasonAuthConfigInvalid: Degraded=True — Authorino rejected the AuthConfig
 	// rendered from spec.authentication, e.g. an issuer URL that passes CR
 	// validation but fails Authorino's own (HYPERFLEET-1537).
