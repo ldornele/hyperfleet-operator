@@ -72,9 +72,13 @@ func AuthConfigConditions(authConfig client.Object) []metav1.Condition {
 
 // authConfigState reports the Authorino AuthConfig's readiness tri-state.
 // Readiness requires all spec hosts linked (order-insensitively) and both
-// conditions True; a Ready=False condition is rejection, which Authorino
-// only writes after evaluating the spec. Authorino v0.28 exposes no
-// observedGeneration, so generation freshness cannot be claimed.
+// conditions True. Rejection is Authorino's reason "Invalid" (the resource
+// failed its validation, e.g. an issuer URL that passed CR validation);
+// Authorino also writes Ready=False with reason "HostsNotLinked" while hosts
+// are still linking (v0.28 status updater), which is pending, not rejection.
+// Authorino v0.28 exposes no observedGeneration, so generation freshness
+// cannot be claimed. Unreadable or absent fields read as absent, keeping the
+// verdict pending rather than failing on malformed status.
 func authConfigState(u *unstructured.Unstructured) (ready, rejected bool, detail string) {
 	conditions, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
 	hosts, _, _ := unstructured.NestedStringSlice(u.Object, "spec", "hosts")
@@ -87,18 +91,31 @@ func authConfigState(u *unstructured.Unstructured) (ready, rejected bool, detail
 	switch {
 	case hostsReady && statusOf(readyCond) == metav1.ConditionTrue && statusOf(availableCond) == metav1.ConditionTrue:
 		return true, false, ""
-	case readyCond != nil && statusOf(readyCond) == metav1.ConditionFalse:
+	case readyCond != nil && statusOf(readyCond) == metav1.ConditionFalse && reasonOf(readyCond) == "Invalid":
 		return false, true, messageOf(readyCond)
 	default:
 		return false, false, "the gateway AuthConfig is applied but Authorino has not reported it ready yet"
 	}
 }
 
+// Gateway API Programmed=False reasons that are terminal — the gateway
+// cannot be programmed without a spec or infrastructure change. Other
+// reasons (NoResources, AddressNotAssigned, ...) are transient while Envoy
+// Gateway is still working, so they stay pending. AddressNotUsable is
+// treated as terminal: the requested addresses cannot be used, and no
+// amount of retrying changes that.
+var terminalProgrammedReasons = map[string]struct{}{
+	"Invalid":          {},
+	"AddressNotUsable": {},
+}
+
 // GatewayConditions derives the Gateway operand's conditions from the live
 // status of the supplied Gateway API Gateway object (unstructured; no
 // gateway-api Go dependency). A nil object means the Gateway was not applied
 // this reconcile. Per ADR-0036, "Envoy ready" is the Programmed condition,
-// not a directly-reconciled Deployment.
+// not a directly-reconciled Deployment. Stale conditions (observed against a
+// previous generation) never decide the verdict, in either direction:
+// unreadable or absent status reads as absent, keeping the verdict pending.
 func GatewayConditions(gateway client.Object) []metav1.Condition {
 	u, _ := gateway.(*unstructured.Unstructured)
 	if u == nil {
@@ -110,17 +127,29 @@ func GatewayConditions(gateway client.Object) []metav1.Condition {
 	accepted := namedCondition(conditions, "Accepted")
 
 	switch {
-	case statusOf(programmed) == metav1.ConditionTrue && statusOf(accepted) == metav1.ConditionTrue:
+	case statusOf(programmed) == metav1.ConditionTrue && currentGeneration(u, programmed) &&
+		statusOf(accepted) == metav1.ConditionTrue && currentGeneration(u, accepted):
 		return []metav1.Condition{
 			available("the gateway is accepted and programmed by Envoy Gateway"),
 			progressingComplete(),
 			degradedAsExpected(),
 		}
+	case accepted != nil && statusOf(accepted) == metav1.ConditionFalse && currentGeneration(u, accepted):
+		// Envoy Gateway evaluated the current spec and rejects the Gateway,
+		// e.g. an unsupported listener or protocol.
+		return []metav1.Condition{
+			unavailable(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing,
+				"Envoy Gateway rejected the gateway: "+messageOf(accepted)),
+			progressingComplete(),
+			degraded(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing,
+				"the gateway is not accepted by Envoy Gateway; check the Gateway spec and the Envoy Gateway controller: "+messageOf(accepted)),
+		}
 	case statusOf(accepted) == metav1.ConditionTrue && programmed != nil &&
-		statusOf(programmed) == metav1.ConditionFalse && currentGeneration(u, programmed):
-		// Accepted at the current generation but not Programmable: Envoy
-		// Gateway evaluated the desired state and cannot program it, e.g. a
-		// missing prerequisite or an invalid listener.
+		statusOf(programmed) == metav1.ConditionFalse && currentGeneration(u, programmed) &&
+		isTerminalProgrammed(reasonOf(programmed)):
+		// Accepted at the current generation but not programmable for a
+		// terminal reason: Envoy Gateway evaluated the desired state and
+		// cannot program it.
 		return []metav1.Condition{
 			unavailable(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing,
 				"Envoy Gateway cannot program the gateway: "+messageOf(programmed)),
@@ -132,6 +161,12 @@ func GatewayConditions(gateway client.Object) []metav1.Condition {
 		return pendingConditions(hyperfleetv1alpha1.ReasonGatewayNotReady,
 			"the gateway is not programmed by Envoy Gateway yet")
 	}
+}
+
+// isTerminalProgrammed reports whether a Programmed=False reason is terminal.
+func isTerminalProgrammed(reason string) bool {
+	_, ok := terminalProgrammedReasons[reason]
+	return ok
 }
 
 // pendingConditions builds the never-healthy-while-pending condition set
@@ -214,6 +249,16 @@ func statusOf(c map[string]any) metav1.ConditionStatus {
 	}
 	s, _ := c["status"].(string)
 	return metav1.ConditionStatus(s)
+}
+
+// reasonOf returns the condition map's "reason" field. Empty when the
+// condition is nil or unreadable.
+func reasonOf(c map[string]any) string {
+	if c == nil {
+		return ""
+	}
+	r, _ := c["reason"].(string)
+	return r
 }
 
 // messageOf returns the condition map's "message" field, defaulting to a
