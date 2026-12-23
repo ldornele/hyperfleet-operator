@@ -1,0 +1,272 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package gateway
+
+import (
+	"slices"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	hyperfleetv1alpha1 "github.com/openshift-hyperfleet/hyperfleet-operator/api/v1alpha1"
+)
+
+// Readiness contract for gateway operands that are not backed by a
+// Deployment (docs/component-pattern.md §6): the Authorino-reconciled
+// AuthConfig and the Gateway API Gateway programmed by Envoy Gateway
+// (ADR-0036). The evaluators are pure: they read the status apply.Objects
+// refreshed into the supplied objects and never touch the cluster, so unit
+// tests can feed constructed objects (HYPERFLEET-1537).
+//
+// Every state yields the full Available/Progressing/Degraded trio:
+// serving (all True), pending (Available=False, Progressing=True,
+// Degraded=False — never a healthy status while pending), or rejected
+// (Degraded=True with the reason naming the failure, so it is surfaced
+// rather than swallowed). A missing operand is pending, not healthy.
+
+// AuthConfigConditions derives the gateway AuthConfig operand's conditions
+// from the live status of the supplied AuthConfig object (already refreshed
+// in place by apply.Objects). A nil object means the AuthConfig was not
+// applied this reconcile.
+func AuthConfigConditions(authConfig client.Object) []metav1.Condition {
+	u, _ := authConfig.(*unstructured.Unstructured)
+	if u == nil {
+		return pendingConditions(hyperfleetv1alpha1.ReasonAuthConfigNotReady, "the gateway AuthConfig is not applied")
+	}
+
+	ready, rejected, detail := authConfigState(u)
+	switch {
+	case ready:
+		return []metav1.Condition{
+			available("the gateway AuthConfig is ready and its hosts are linked"),
+			progressingComplete(),
+			degradedAsExpected(),
+		}
+	case rejected:
+		return []metav1.Condition{
+			unavailable(hyperfleetv1alpha1.ReasonAuthConfigInvalid,
+				"Authorino rejected the gateway AuthConfig: "+detail),
+			progressingComplete(),
+			degraded(hyperfleetv1alpha1.ReasonAuthConfigInvalid,
+				"the gateway AuthConfig rendered from spec.authentication is invalid: "+detail),
+		}
+	default:
+		return pendingConditions(hyperfleetv1alpha1.ReasonAuthConfigNotReady, detail)
+	}
+}
+
+// authConfigState reports the Authorino AuthConfig's readiness tri-state.
+// Readiness requires all spec hosts linked (order-insensitively) and both
+// conditions True; a Ready=False condition is rejection, which Authorino
+// only writes after evaluating the spec. Authorino v0.28 exposes no
+// observedGeneration, so generation freshness cannot be claimed.
+func authConfigState(u *unstructured.Unstructured) (ready, rejected bool, detail string) {
+	conditions, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
+	hosts, _, _ := unstructured.NestedStringSlice(u.Object, "spec", "hosts")
+	linked, _, _ := unstructured.NestedStringSlice(u.Object, "status", "summary", "hostsReady")
+	readyCond := namedCondition(conditions, "Ready")
+	availableCond := namedCondition(conditions, "Available")
+
+	hostsReady := len(hosts) > 0 && slices.Equal(sortedCopy(hosts), sortedCopy(linked))
+
+	switch {
+	case hostsReady && statusOf(readyCond) == metav1.ConditionTrue && statusOf(availableCond) == metav1.ConditionTrue:
+		return true, false, ""
+	case readyCond != nil && statusOf(readyCond) == metav1.ConditionFalse:
+		return false, true, messageOf(readyCond)
+	default:
+		return false, false, "the gateway AuthConfig is applied but Authorino has not reported it ready yet"
+	}
+}
+
+// GatewayConditions derives the Gateway operand's conditions from the live
+// status of the supplied Gateway API Gateway object (unstructured; no
+// gateway-api Go dependency). A nil object means the Gateway was not applied
+// this reconcile. Per ADR-0036, "Envoy ready" is the Programmed condition,
+// not a directly-reconciled Deployment.
+func GatewayConditions(gateway client.Object) []metav1.Condition {
+	u, _ := gateway.(*unstructured.Unstructured)
+	if u == nil {
+		return pendingConditions(hyperfleetv1alpha1.ReasonGatewayNotReady, "the gateway Gateway is not applied")
+	}
+
+	conditions, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
+	programmed := namedCondition(conditions, "Programmed")
+	accepted := namedCondition(conditions, "Accepted")
+
+	switch {
+	case statusOf(programmed) == metav1.ConditionTrue && statusOf(accepted) == metav1.ConditionTrue:
+		return []metav1.Condition{
+			available("the gateway is accepted and programmed by Envoy Gateway"),
+			progressingComplete(),
+			degradedAsExpected(),
+		}
+	case statusOf(accepted) == metav1.ConditionTrue && programmed != nil &&
+		statusOf(programmed) == metav1.ConditionFalse && currentGeneration(u, programmed):
+		// Accepted at the current generation but not Programmable: Envoy
+		// Gateway evaluated the desired state and cannot program it, e.g. a
+		// missing prerequisite or an invalid listener.
+		return []metav1.Condition{
+			unavailable(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing,
+				"Envoy Gateway cannot program the gateway: "+messageOf(programmed)),
+			progressingComplete(),
+			degraded(hyperfleetv1alpha1.ReasonGatewayPrerequisiteMissing,
+				"the gateway is accepted but not programmable; check the Envoy Gateway controller and its prerequisites: "+messageOf(programmed)),
+		}
+	default:
+		return pendingConditions(hyperfleetv1alpha1.ReasonGatewayNotReady,
+			"the gateway is not programmed by Envoy Gateway yet")
+	}
+}
+
+// pendingConditions builds the never-healthy-while-pending condition set
+// (HYPERFLEET-1537).
+func pendingConditions(reason, detail string) []metav1.Condition {
+	return []metav1.Condition{
+		unavailable(reason, detail),
+		{
+			Type:    hyperfleetv1alpha1.ConditionProgressing,
+			Status:  metav1.ConditionTrue,
+			Reason:  reason,
+			Message: detail,
+		},
+		degradedAsExpected(),
+	}
+}
+
+func available(message string) metav1.Condition {
+	return metav1.Condition{
+		Type:    hyperfleetv1alpha1.ConditionAvailable,
+		Status:  metav1.ConditionTrue,
+		Reason:  hyperfleetv1alpha1.ReasonDeploymentAvailable,
+		Message: message,
+	}
+}
+
+func unavailable(reason, message string) metav1.Condition {
+	return metav1.Condition{
+		Type:    hyperfleetv1alpha1.ConditionAvailable,
+		Status:  metav1.ConditionFalse,
+		Reason:  reason,
+		Message: message,
+	}
+}
+
+func degraded(reason, message string) metav1.Condition {
+	return metav1.Condition{
+		Type:    hyperfleetv1alpha1.ConditionDegraded,
+		Status:  metav1.ConditionTrue,
+		Reason:  reason,
+		Message: message,
+	}
+}
+
+func progressingComplete() metav1.Condition {
+	return metav1.Condition{
+		Type:    hyperfleetv1alpha1.ConditionProgressing,
+		Status:  metav1.ConditionFalse,
+		Reason:  hyperfleetv1alpha1.ReasonRolloutComplete,
+		Message: "the gateway operand has completed rollout",
+	}
+}
+
+func degradedAsExpected() metav1.Condition {
+	return metav1.Condition{
+		Type:    hyperfleetv1alpha1.ConditionDegraded,
+		Status:  metav1.ConditionFalse,
+		Reason:  hyperfleetv1alpha1.ReasonAsExpected,
+		Message: "no failure detected",
+	}
+}
+
+// namedCondition returns the status.conditions entry with the given type, as
+// a map, or nil when unreadable or absent.
+func namedCondition(conditions []any, name string) map[string]any {
+	for _, raw := range conditions {
+		c, _ := raw.(map[string]any)
+		if c["type"] == name {
+			return c
+		}
+	}
+	return nil
+}
+
+// statusOf returns the condition map's "status" field. Empty when the
+// condition is nil or unreadable.
+func statusOf(c map[string]any) metav1.ConditionStatus {
+	if c == nil {
+		return ""
+	}
+	s, _ := c["status"].(string)
+	return metav1.ConditionStatus(s)
+}
+
+// messageOf returns the condition map's "message" field, defaulting to a
+// generic detail when unreadable.
+func messageOf(c map[string]any) string {
+	if c == nil {
+		return "no detail reported"
+	}
+	m, _ := c["message"].(string)
+	if m == "" {
+		return "no detail reported"
+	}
+	return m
+}
+
+// currentGeneration reports whether the condition was observed against the
+// object's current generation, so a stale condition does not masquerade as
+// a current verdict. Conditions without an observable observedGeneration
+// are treated as current.
+func currentGeneration(u *unstructured.Unstructured, c map[string]any) bool {
+	observed, found, err := unstructured.NestedInt64(c, "observedGeneration")
+	if err != nil || !found {
+		return true
+	}
+	return observed == u.GetGeneration()
+}
+
+// sortedCopy returns a sorted copy of the slice, so readiness comparisons
+// are order-insensitive without mutating the object under inspection.
+func sortedCopy(in []string) []string {
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return out
+}
+
+// FindAuthConfig returns the AuthConfig from the applied object list, or nil
+// when absent. The controller passes apply.Objects' refreshed objects here.
+func FindAuthConfig(applied []client.Object) client.Object {
+	return findNamed(applied, "authorino.kuadrant.io", "AuthConfig", AuthConfigName)
+}
+
+// FindGateway returns the Gateway API Gateway from the applied object list,
+// or nil when absent.
+func FindGateway(applied []client.Object) client.Object {
+	return findNamed(applied, "gateway.networking.k8s.io", "Gateway", gatewayServiceName)
+}
+
+func findNamed(applied []client.Object, group, kind, name string) client.Object {
+	for _, o := range applied {
+		gvk := o.GetObjectKind().GroupVersionKind()
+		if gvk.Group == group && gvk.Kind == kind && o.GetName() == name {
+			return o
+		}
+	}
+	return nil
+}

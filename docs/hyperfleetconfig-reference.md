@@ -319,6 +319,10 @@ as published vocabulary rather than free-form text.
 | `Degraded` | `True` | `ReferencedSecretMissing` | A database or TLS Secret reference does not resolve in the operator namespace. |
 | `Degraded` | `True` | `ReconcileError` | Any other error prevented the latest reconcile from reaching or maintaining the desired state. |
 | `Degraded` | `True` | `ProgressDeadlineExceeded` | An operand Deployment has exceeded its progress deadline; the rollout has stalled and may require administrator intervention. |
+| `Degraded` | `True` | `GatewayPrerequisiteMissing` | The gateway is enabled but a prerequisite (a gateway operand CRD or the gateway watches) is not installed or not established; the message names the required installer or manager restart. |
+| `Degraded` | `True` | `AuthConfigInvalid` | The gateway AuthConfig rendered from `spec.authentication` was rejected (for example an issuer URL that passes CR validation but fails Authorino's own validation). |
+| `Available` | `False` | `AuthConfigNotReady` | The AuthConfig is applied but Authorino has not reported it ready; the authentication path is not yet serving (also reported as `Progressing=True`). |
+| `Available` | `False` | `GatewayNotReady` | The Gateway API Gateway is applied but not yet programmed by Envoy Gateway; no data plane is serving yet (also reported as `Progressing=True`). |
 
 Each condition's `observedGeneration` is the CR generation against which that
 specific condition was evaluated. `lastTransitionTime` changes only when the

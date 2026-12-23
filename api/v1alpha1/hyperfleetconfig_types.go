@@ -133,6 +133,23 @@ const (
 	// operand Deployment has exceeded its progress deadline; the rollout has
 	// stalled and may require intervention.
 	ReasonProgressDeadlineExceeded = "ProgressDeadlineExceeded"
+	// ReasonGatewayPrerequisiteMissing: Degraded=True — the gateway is enabled
+	// but a prerequisite is missing: an operand CRD is not installed, or the
+	// manager was started without the gateway watches. The message names the
+	// required installer or manager restart (HYPERFLEET-1537).
+	ReasonGatewayPrerequisiteMissing = "GatewayPrerequisiteMissing"
+	// ReasonAuthConfigInvalid: Degraded=True — Authorino rejected the AuthConfig
+	// rendered from spec.authentication, e.g. an issuer URL that passes CR
+	// validation but fails Authorino's own (HYPERFLEET-1537).
+	ReasonAuthConfigInvalid = "AuthConfigInvalid"
+	// ReasonAuthConfigNotReady: Available=False / Progressing=True — the
+	// AuthConfig is applied but Authorino has not reported it ready yet;
+	// pending, not degraded (HYPERFLEET-1537).
+	ReasonAuthConfigNotReady = "AuthConfigNotReady"
+	// ReasonGatewayNotReady: Available=False / Progressing=True — the Gateway
+	// is applied but not yet programmed by Envoy Gateway; pending, not
+	// degraded (HYPERFLEET-1537).
+	ReasonGatewayNotReady = "GatewayNotReady"
 )
 
 // SecretReference references a Secret by name. Referenced Secrets must live in
