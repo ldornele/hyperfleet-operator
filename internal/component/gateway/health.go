@@ -17,13 +17,16 @@ limitations under the License.
 package gateway
 
 import (
+	"fmt"
 	"slices"
 
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	hyperfleetv1alpha1 "github.com/openshift-hyperfleet/hyperfleet-operator/api/v1alpha1"
+	"github.com/openshift-hyperfleet/hyperfleet-operator/internal/component"
 )
 
 // Readiness contract for gateway operands that are not backed by a
@@ -60,10 +63,10 @@ func AuthConfigConditions(authConfig client.Object) []metav1.Condition {
 	case rejected:
 		return []metav1.Condition{
 			unavailable(hyperfleetv1alpha1.ReasonAuthConfigInvalid,
-				"Authorino rejected the gateway AuthConfig: "+detail),
+				"Authorino could not load the gateway AuthConfig: "+detail),
 			progressingComplete(),
 			degraded(hyperfleetv1alpha1.ReasonAuthConfigInvalid,
-				"the gateway AuthConfig rendered from spec.authentication is invalid: "+detail),
+				"Authorino could not load the gateway AuthConfig: "+detail),
 		}
 	default:
 		return pendingConditions(hyperfleetv1alpha1.ReasonAuthConfigNotReady, detail)
@@ -72,14 +75,12 @@ func AuthConfigConditions(authConfig client.Object) []metav1.Condition {
 
 // authConfigState reports the Authorino AuthConfig's readiness tri-state.
 // Readiness requires all spec hosts linked (order-insensitively) and both
-// conditions True. Rejection is Authorino's reason "Invalid": Authorino
-// failed to translate the resource (v0.28 auth config controller) and
-// reports the error as the condition message. Authorino also writes
-// Ready=False with reason "HostsNotLinked" while hosts are still linking,
-// which is pending, not rejection. Authorino v0.28 exposes no
-// observedGeneration, so generation freshness cannot be claimed. Unreadable
-// or absent fields read as absent, keeping the verdict pending rather than
-// failing on malformed status.
+// conditions True. Rejection is Authorino's reason "Invalid": any load
+// error, e.g. translation failed or a referenced Secret is missing — not
+// necessarily a spec problem. Ready=False/HostsNotLinked while hosts are
+// still linking is pending, not rejection. Authorino v0.28 exposes no
+// observedGeneration, so freshness cannot be claimed; unreadable or absent
+// fields read as absent, keeping the verdict pending.
 func authConfigState(u *unstructured.Unstructured) (ready, rejected bool, detail string) {
 	conditions, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
 	hosts, _, _ := unstructured.NestedStringSlice(u.Object, "spec", "hosts")
@@ -99,6 +100,72 @@ func authConfigState(u *unstructured.Unstructured) (ready, rejected bool, detail
 	}
 }
 
+// AuthorinoConditions derives the Authorino operand's conditions from the
+// live status of the Authorino instance Deployment. That Deployment is owned
+// by the authorino-operator, so it is not in the operator's applied set; the
+// re-land's Conditions() fetches it. The AuthConfig's Ready=True is
+// Authorino's own report and goes stale when the instance is down, so the
+// instance itself must be checked (HYPERFLEET-1537). A nil Deployment is
+// pending, not healthy.
+func AuthorinoConditions(dep *appsv1.Deployment) []metav1.Condition {
+	if dep == nil {
+		return pendingConditions(hyperfleetv1alpha1.ReasonDeploymentUnavailable,
+			"the Authorino instance Deployment has not been observed yet")
+	}
+	return []metav1.Condition{
+		authorinoAvailable(dep),
+		authorinoProgressing(dep),
+		component.DegradedCondition(dep, "Authorino"),
+	}
+}
+
+// authorinoAvailable mirrors the API component's Available contract, scaled
+// to the Authorino instance Deployment's replica counts.
+func authorinoAvailable(dep *appsv1.Deployment) metav1.Condition {
+	desired := int32(1)
+	if dep.Spec.Replicas != nil {
+		desired = *dep.Spec.Replicas
+	}
+	switch {
+	case dep.Status.AvailableReplicas >= desired && desired > 0:
+		return available("the Authorino instance Deployment is available")
+	case dep.Status.AvailableReplicas == 0:
+		return unavailable(hyperfleetv1alpha1.ReasonDeploymentUnavailable,
+			"the Authorino instance Deployment has no available replicas")
+	default:
+		return unavailable(hyperfleetv1alpha1.ReasonDeploymentNotReady,
+			fmt.Sprintf("the Authorino instance Deployment has %d/%d replicas available", dep.Status.AvailableReplicas, desired))
+	}
+}
+
+// authorinoProgressing mirrors the API component's Progressing contract.
+func authorinoProgressing(dep *appsv1.Deployment) metav1.Condition {
+	if component.IsProgressDeadlineExceeded(dep) {
+		return metav1.Condition{
+			Type:    hyperfleetv1alpha1.ConditionProgressing,
+			Status:  metav1.ConditionFalse,
+			Reason:  hyperfleetv1alpha1.ReasonProgressDeadlineExceeded,
+			Message: component.ProgressDeadlineExceededMessage("Authorino"),
+		}
+	}
+	desired := int32(1)
+	if dep.Spec.Replicas != nil {
+		desired = *dep.Spec.Replicas
+	}
+	if dep.Status.ObservedGeneration < dep.Generation ||
+		dep.Status.UpdatedReplicas < desired ||
+		dep.Status.Replicas != dep.Status.UpdatedReplicas ||
+		dep.Status.AvailableReplicas < dep.Status.UpdatedReplicas {
+		return metav1.Condition{
+			Type:    hyperfleetv1alpha1.ConditionProgressing,
+			Status:  metav1.ConditionTrue,
+			Reason:  hyperfleetv1alpha1.ReasonRolloutInProgress,
+			Message: "the Authorino instance Deployment rollout has not completed",
+		}
+	}
+	return progressingComplete()
+}
+
 // Gateway API Programmed=False reasons that are terminal — the gateway
 // cannot be programmed without a spec or infrastructure change. Other
 // reasons (NoResources, AddressNotAssigned, ...) are transient while Envoy
@@ -108,6 +175,33 @@ func authConfigState(u *unstructured.Unstructured) (ready, rejected bool, detail
 var terminalProgrammedReasons = map[string]struct{}{
 	"Invalid":          {},
 	"AddressNotUsable": {},
+}
+
+// listenersState reports whether every reported listener is programmed at
+// the current generation. The gateway-level Programmed stays True while a
+// listener is broken on a running gateway (e.g. its cert Secret
+// disappeared; Envoy Gateway keeps the old pods and Service), so the
+// listener conditions are the only signal.
+func listenersState(u *unstructured.Unstructured) (ok, pending bool, detail string) {
+	listeners, _, _ := unstructured.NestedSlice(u.Object, "status", "listeners")
+	if len(listeners) == 0 {
+		return false, true, "the gateway listeners have not been reported yet"
+	}
+	for _, raw := range listeners {
+		l, _ := raw.(map[string]any)
+		name, _ := l["name"].(string)
+		conds, _, _ := unstructured.NestedSlice(l, "conditions")
+		programmed := namedCondition(conds, "Programmed")
+		switch {
+		case programmed == nil:
+			return false, true, "the gateway listener " + name + " has not reported its status yet"
+		case !currentGeneration(u, programmed):
+			return false, true, "the gateway listener " + name + " status is not current"
+		case statusOf(programmed) == metav1.ConditionFalse:
+			return false, false, fmt.Sprintf("listener %s is not programmed: %s", name, messageOf(programmed))
+		}
+	}
+	return true, false, ""
 }
 
 // GatewayConditions derives the Gateway operand's conditions from the live
@@ -130,10 +224,24 @@ func GatewayConditions(gateway client.Object) []metav1.Condition {
 	switch {
 	case statusOf(programmed) == metav1.ConditionTrue && currentGeneration(u, programmed) &&
 		statusOf(accepted) == metav1.ConditionTrue && currentGeneration(u, accepted):
-		return []metav1.Condition{
-			available("the gateway is accepted and programmed by Envoy Gateway"),
-			progressingComplete(),
-			degradedAsExpected(),
+		listenersOK, listenersPending, detail := listenersState(u)
+		switch {
+		case listenersOK:
+			return []metav1.Condition{
+				available("the gateway is accepted and programmed by Envoy Gateway"),
+				progressingComplete(),
+				degradedAsExpected(),
+			}
+		case listenersPending:
+			return pendingConditions(hyperfleetv1alpha1.ReasonGatewayNotReady, detail)
+		default:
+			return []metav1.Condition{
+				unavailable(hyperfleetv1alpha1.ReasonGatewayInvalid,
+					"Envoy Gateway cannot program the gateway: "+detail),
+				progressingComplete(),
+				degraded(hyperfleetv1alpha1.ReasonGatewayInvalid,
+					"the gateway is not programmable; check the Gateway spec and its Secrets: "+detail),
+			}
 		}
 	case accepted != nil && statusOf(accepted) == metav1.ConditionFalse && currentGeneration(u, accepted):
 		// Envoy Gateway evaluated the current spec and rejects the Gateway,

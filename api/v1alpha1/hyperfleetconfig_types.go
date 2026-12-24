@@ -144,9 +144,9 @@ const (
 	// Distinct from ReasonGatewayPrerequisiteMissing, which names a missing
 	// installer or manager restart (HYPERFLEET-1537).
 	ReasonGatewayInvalid = "GatewayInvalid"
-	// ReasonAuthConfigInvalid: Degraded=True — Authorino rejected the AuthConfig
-	// rendered from spec.authentication during translation of the resource; the
-	// message carries Authorino's detail (HYPERFLEET-1537).
+	// ReasonAuthConfigInvalid: Degraded=True — Authorino could not load the
+	// gateway AuthConfig (translation failed, or a referenced Secret is
+	// missing); the message carries Authorino's detail (HYPERFLEET-1537).
 	ReasonAuthConfigInvalid = "AuthConfigInvalid"
 	// ReasonAuthConfigNotReady: Available=False / Progressing=True — the
 	// AuthConfig is applied but Authorino has not reported it ready yet;

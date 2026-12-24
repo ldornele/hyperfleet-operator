@@ -321,9 +321,9 @@ as published vocabulary rather than free-form text.
 | `Degraded` | `True` | `ProgressDeadlineExceeded` | An operand Deployment has exceeded its progress deadline; the rollout has stalled and may require administrator intervention. |
 | `Degraded` | `True` | `GatewayPrerequisiteMissing` | The gateway is enabled but a prerequisite (a gateway operand CRD or the gateway watches) is not installed or not established; the message names the required installer or manager restart. |
 | `Degraded` | `True` | `GatewayInvalid` | Envoy Gateway evaluated the current Gateway spec and rejects it, or cannot program it for a terminal reason; the message carries Envoy Gateway's detail. |
-| `Degraded` | `True` | `AuthConfigInvalid` | The gateway AuthConfig rendered from `spec.authentication` was rejected by Authorino during translation of the resource; the message carries Authorino's detail. |
-| `Available` | `False` | `AuthConfigNotReady` | The AuthConfig is applied but Authorino has not reported it ready; the authentication path is not yet serving (also reported as `Progressing=True`). |
-| `Available` | `False` | `GatewayNotReady` | The Gateway API Gateway is applied but not yet programmed by Envoy Gateway; no data plane is serving yet (also reported as `Progressing=True`). |
+| `Degraded` | `True` | `AuthConfigInvalid` | Authorino could not load the gateway AuthConfig, for example translation failed or a referenced Secret is missing; the message carries Authorino's detail. |
+| `Available` | `False` | `AuthConfigNotReady` | The AuthConfig is applied but Authorino has not reported it ready (also reported as `Progressing=True`). After a spec change, the previously applied configuration may still be serving. |
+| `Available` | `False` | `GatewayNotReady` | The Gateway API Gateway is applied but not yet programmed by Envoy Gateway at the current generation (also reported as `Progressing=True`). After a spec change, a previously programmed data plane may still be serving. |
 
 Each condition's `observedGeneration` is the CR generation against which that
 specific condition was evaluated. `lastTransitionTime` changes only when the

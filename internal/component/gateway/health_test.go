@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -97,6 +99,27 @@ func gatewayAPICondition(name, status string, observedGeneration int64, reason, 
 	}
 }
 
+// listenerStatus builds a status.listeners entry.
+func listenerStatus(name string, conds ...map[string]any) map[string]any {
+	anyConds := make([]any, len(conds))
+	for i, c := range conds {
+		anyConds[i] = c
+	}
+	return map[string]any{"name": name, "conditions": anyConds}
+}
+
+// setListeners attaches status.listeners to the Gateway fixture.
+func setListeners(t *testing.T, u *unstructured.Unstructured, listeners ...map[string]any) {
+	t.Helper()
+	anyListeners := make([]any, len(listeners))
+	for i, l := range listeners {
+		anyListeners[i] = l
+	}
+	if err := unstructured.SetNestedSlice(u.Object, anyListeners, "status", "listeners"); err != nil {
+		t.Fatalf("set status.listeners: %v", err)
+	}
+}
+
 func conditionByType(conds []metav1.Condition, condType string) metav1.Condition {
 	for _, c := range conds {
 		if c.Type == condType {
@@ -171,9 +194,30 @@ func TestAuthConfigConditionsPartiallyLinkedHostsPending(t *testing.T) {
 	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionTrue))
 }
 
-// HYPERFLEET-1537: an AuthConfig Authorino rejected during translation
-// (Ready=False with reason Invalid) surfaces as Degraded naming the gateway,
-// not a silent failure.
+// Guards the hosts-linkage check in the ready verdict: with Ready and
+// Available both True but a host not linked, the verdict must stay pending —
+// without the linkage check this reports ready off a stale conditions pair.
+func TestAuthConfigConditionsReadyTrueUnlinkedHostPending(t *testing.T) {
+	g := NewWithT(t)
+
+	obj := authConfigObject(t,
+		[]string{testHostA, testHostB},
+		[]string{testHostA},
+		authorinoCondition("Ready", "True", "Reconciled", ""),
+		authorinoCondition("Available", "True", "HostsLinked", ""),
+	)
+
+	conds := AuthConfigConditions(obj)
+	available := conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable)
+	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonAuthConfigNotReady))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+}
+
+// HYPERFLEET-1537: a load failure Authorino reports as Invalid surfaces as
+// Degraded. The message must not point at spec.authentication: Invalid
+// covers any load error, e.g. a missing referenced Secret.
 func TestAuthConfigConditionsRejectedIsDegraded(t *testing.T) {
 	g := NewWithT(t)
 
@@ -188,12 +232,14 @@ func TestAuthConfigConditionsRejectedIsDegraded(t *testing.T) {
 	available := conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable)
 	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
 	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonAuthConfigInvalid))
+	g.Expect(available.Message).To(ContainSubstring("could not load the gateway AuthConfig"))
 	g.Expect(available.Message).To(ContainSubstring("invalid host pattern"))
 
 	degraded := conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded)
 	g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
 	g.Expect(degraded.Reason).To(Equal(hyperfleetv1alpha1.ReasonAuthConfigInvalid))
-	g.Expect(degraded.Message).To(ContainSubstring("spec.authentication"))
+	g.Expect(degraded.Message).To(ContainSubstring("could not load the gateway AuthConfig"))
+	g.Expect(degraded.Message).ToNot(ContainSubstring("spec.authentication"))
 }
 
 // A nil object (not applied this reconcile) is pending, not healthy.
@@ -213,6 +259,9 @@ func TestGatewayConditionsProgrammed(t *testing.T) {
 		gatewayAPICondition("Accepted", "True", 2, "Accepted", ""),
 		gatewayAPICondition("Programmed", "True", 2, "Programmed", ""),
 	)
+	setListeners(t, obj,
+		listenerStatus("https", gatewayAPICondition("Programmed", "True", 2, "Programmed", "")),
+	)
 
 	conds := GatewayConditions(obj)
 	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Status).To(Equal(metav1.ConditionTrue))
@@ -220,14 +269,41 @@ func TestGatewayConditionsProgrammed(t *testing.T) {
 	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
 }
 
-// Stale True conditions observed against a previous generation must not
-// decide the verdict: pending, not healthy.
-func TestGatewayConditionsStaleTrueConditionsPending(t *testing.T) {
+// HYPERFLEET-1537, per review: a broken listener on a running gateway only
+// shows in status.listeners, so serving requires every listener programmed
+// at the current generation.
+func TestGatewayConditionsBrokenListenerIsDegraded(t *testing.T) {
 	g := NewWithT(t)
 
 	obj := gatewayObject(t,
-		gatewayAPICondition("Accepted", "True", 1, "Accepted", ""),
-		gatewayAPICondition("Programmed", "True", 1, "Programmed", ""),
+		gatewayAPICondition("Accepted", "True", 2, "Accepted", ""),
+		gatewayAPICondition("Programmed", "True", 2, "Programmed", ""),
+	)
+	setListeners(t, obj,
+		listenerStatus("https", gatewayAPICondition("Programmed", "True", 2, "Programmed", "")),
+		listenerStatus("other", gatewayAPICondition("Programmed", "False", 2, "Invalid", "secret not found")),
+	)
+
+	conds := GatewayConditions(obj)
+	available := conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable)
+	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayInvalid))
+	g.Expect(available.Message).To(ContainSubstring("listener other is not programmed"))
+	g.Expect(available.Message).To(ContainSubstring("secret not found"))
+
+	degraded := conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded)
+	g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(degraded.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayInvalid))
+}
+
+// A programmed gateway with no listener report yet is pending, never
+// healthy.
+func TestGatewayConditionsListenersPending(t *testing.T) {
+	g := NewWithT(t)
+
+	obj := gatewayObject(t,
+		gatewayAPICondition("Accepted", "True", 2, "Accepted", ""),
+		gatewayAPICondition("Programmed", "True", 2, "Programmed", ""),
 	)
 
 	conds := GatewayConditions(obj)
@@ -235,6 +311,82 @@ func TestGatewayConditionsStaleTrueConditionsPending(t *testing.T) {
 	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
 	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayNotReady))
 	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionTrue))
+}
+
+// A stale listener Programmed condition is not a current verdict.
+func TestGatewayConditionsStaleListenerIsPending(t *testing.T) {
+	g := NewWithT(t)
+
+	obj := gatewayObject(t,
+		gatewayAPICondition("Accepted", "True", 2, "Accepted", ""),
+		gatewayAPICondition("Programmed", "True", 2, "Programmed", ""),
+	)
+	setListeners(t, obj,
+		listenerStatus("https", gatewayAPICondition("Programmed", "False", 1, "Invalid", "stale failure")),
+	)
+
+	conds := GatewayConditions(obj)
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayNotReady))
+}
+
+// Stale True conditions observed against a previous generation must not
+// decide the verdict: pending, not healthy. The healthy listener makes this
+// guard the generation checks — with the checks dropped, this reports
+// available.
+func TestGatewayConditionsStaleTrueConditionsPending(t *testing.T) {
+	g := NewWithT(t)
+
+	obj := gatewayObject(t,
+		gatewayAPICondition("Accepted", "True", 1, "Accepted", ""),
+		gatewayAPICondition("Programmed", "True", 1, "Programmed", ""),
+	)
+	setListeners(t, obj,
+		listenerStatus("https", gatewayAPICondition("Programmed", "True", 2, "Programmed", "")),
+	)
+
+	conds := GatewayConditions(obj)
+	available := conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable)
+	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayNotReady))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionTrue))
+}
+
+// Each generation check is guarded on its own: a stale Programmed with a
+// current Accepted is pending — dropping the Programmed freshness check
+// alone would report available here.
+func TestGatewayConditionsStaleProgrammedTrueIsPending(t *testing.T) {
+	g := NewWithT(t)
+
+	obj := gatewayObject(t,
+		gatewayAPICondition("Accepted", "True", 2, "Accepted", ""),
+		gatewayAPICondition("Programmed", "True", 1, "Programmed", ""),
+	)
+	setListeners(t, obj,
+		listenerStatus("https", gatewayAPICondition("Programmed", "True", 2, "Programmed", "")),
+	)
+
+	conds := GatewayConditions(obj)
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayNotReady))
+}
+
+// The converse guard: a stale Accepted with a current Programmed is pending
+// — dropping the Accepted freshness check alone would report available.
+func TestGatewayConditionsStaleAcceptedTrueIsPending(t *testing.T) {
+	g := NewWithT(t)
+
+	obj := gatewayObject(t,
+		gatewayAPICondition("Accepted", "True", 1, "Accepted", ""),
+		gatewayAPICondition("Programmed", "True", 2, "Programmed", ""),
+	)
+	setListeners(t, obj,
+		listenerStatus("https", gatewayAPICondition("Programmed", "True", 2, "Programmed", "")),
+	)
+
+	conds := GatewayConditions(obj)
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayNotReady))
 }
 
 // Not yet programmed: pending — never healthy while the data plane is not
@@ -349,6 +501,92 @@ func TestGatewayConditionsMissingObjectPending(t *testing.T) {
 	conds := GatewayConditions(nil)
 	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Status).To(Equal(metav1.ConditionFalse))
 	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayNotReady))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionTrue))
+}
+
+// authorinoDeployment builds the Authorino instance Deployment with the
+// given replica status. All counts equal means a fully rolled-out
+// deployment at the current generation.
+func authorinoDeployment(available, updated, replicas int32, progressing *metav1.Condition) *appsv1.Deployment {
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: AuthorinoName, Namespace: "hyperfleet-system", Generation: 1},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptrTo(int32(1))},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			Replicas:           replicas,
+			UpdatedReplicas:    updated,
+			AvailableReplicas:  available,
+		},
+	}
+	if progressing != nil {
+		dep.Status.Conditions = []appsv1.DeploymentCondition{{
+			Type:   appsv1.DeploymentProgressing,
+			Status: corev1.ConditionStatus(progressing.Status),
+			Reason: progressing.Reason,
+		}}
+	}
+	return dep
+}
+
+func ptrTo(i int32) *int32 { return &i }
+
+func TestAuthorinoConditionsReady(t *testing.T) {
+	g := NewWithT(t)
+
+	conds := AuthorinoConditions(authorinoDeployment(1, 1, 1, nil))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+}
+
+// HYPERFLEET-1537: the Authorino instance itself must be checked — the
+// AuthConfig's Ready=True is Authorino's own report and goes stale when the
+// instance is down, so a down instance is pending here, never healthy.
+func TestAuthorinoConditionsDownIsPending(t *testing.T) {
+	g := NewWithT(t)
+
+	conds := AuthorinoConditions(authorinoDeployment(0, 1, 1, nil))
+	available := conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable)
+	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonDeploymentUnavailable))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+}
+
+func TestAuthorinoConditionsPartiallyReadyIsPending(t *testing.T) {
+	g := NewWithT(t)
+
+	dep := authorinoDeployment(1, 2, 2, nil)
+	dep.Spec.Replicas = ptrTo(int32(2))
+
+	conds := AuthorinoConditions(dep)
+	available := conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable)
+	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonDeploymentNotReady))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionTrue))
+}
+
+func TestAuthorinoConditionsStalledRolloutIsDegraded(t *testing.T) {
+	g := NewWithT(t)
+
+	dep := authorinoDeployment(0, 1, 1, &metav1.Condition{
+		Status: metav1.ConditionFalse, Reason: "ProgressDeadlineExceeded",
+	})
+
+	conds := AuthorinoConditions(dep)
+	degraded := conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded)
+	g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(degraded.Reason).To(Equal(hyperfleetv1alpha1.ReasonProgressDeadlineExceeded))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionFalse))
+}
+
+func TestAuthorinoConditionsMissingDeploymentPending(t *testing.T) {
+	g := NewWithT(t)
+
+	conds := AuthorinoConditions(nil)
+	available := conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable)
+	g.Expect(available.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(available.Reason).To(Equal(hyperfleetv1alpha1.ReasonDeploymentUnavailable))
 	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionProgressing).Status).To(Equal(metav1.ConditionTrue))
 }
 
