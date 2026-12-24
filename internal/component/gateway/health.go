@@ -181,7 +181,9 @@ var terminalProgrammedReasons = map[string]struct{}{
 // the current generation. The gateway-level Programmed stays True while a
 // listener is broken on a running gateway (e.g. its cert Secret
 // disappeared; Envoy Gateway keeps the old pods and Service), so the
-// listener conditions are the only signal.
+// listener conditions are the only signal. A current failure wins over a
+// pending signal regardless of listener order; only Programmed=True
+// counts as serving.
 func listenersState(u *unstructured.Unstructured) (ok, pending bool, detail string) {
 	listeners, _, _ := unstructured.NestedSlice(u.Object, "status", "listeners")
 	if len(listeners) == 0 {
@@ -193,15 +195,23 @@ func listenersState(u *unstructured.Unstructured) (ok, pending bool, detail stri
 		conds, _, _ := unstructured.NestedSlice(l, "conditions")
 		programmed := namedCondition(conds, "Programmed")
 		switch {
-		case programmed == nil:
-			return false, true, "the gateway listener " + name + " has not reported its status yet"
-		case !currentGeneration(u, programmed):
-			return false, true, "the gateway listener " + name + " status is not current"
-		case statusOf(programmed) == metav1.ConditionFalse:
+		case programmed != nil && statusOf(programmed) == metav1.ConditionFalse && currentGeneration(u, programmed):
+			// A current failure wins over any pending signal, regardless of
+			// listener order.
 			return false, false, fmt.Sprintf("listener %s is not programmed: %s", name, messageOf(programmed))
+		case programmed == nil:
+			pending = true
+			detail = "the gateway listener " + name + " has not reported its status yet"
+		case !currentGeneration(u, programmed):
+			pending = true
+			detail = "the gateway listener " + name + " status is not current"
+		case statusOf(programmed) != metav1.ConditionTrue:
+			// Unknown or unreadable statuses are not a verdict either way.
+			pending = true
+			detail = "the gateway listener " + name + " has not reported a programmed status"
 		}
 	}
-	return true, false, ""
+	return !pending, pending, detail
 }
 
 // GatewayConditions derives the Gateway operand's conditions from the live

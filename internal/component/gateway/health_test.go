@@ -330,6 +330,46 @@ func TestGatewayConditionsStaleListenerIsPending(t *testing.T) {
 	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayNotReady))
 }
 
+// Only True is a serving verdict for a listener: an Unknown status (or any
+// other non-True value) keeps the gateway pending, never healthy.
+func TestGatewayConditionsUnknownListenerIsPending(t *testing.T) {
+	g := NewWithT(t)
+
+	obj := gatewayObject(t,
+		gatewayAPICondition("Accepted", "True", 2, "Accepted", ""),
+		gatewayAPICondition("Programmed", "True", 2, "Programmed", ""),
+	)
+	setListeners(t, obj,
+		listenerStatus("https", gatewayAPICondition("Programmed", "Unknown", 2, "Pending", "")),
+	)
+
+	conds := GatewayConditions(obj)
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionAvailable).Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayNotReady))
+	g.Expect(conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded).Status).To(Equal(metav1.ConditionFalse))
+}
+
+// A current failure wins over a pending signal regardless of listener order:
+// a listener without status first must not hide a broken listener second.
+func TestGatewayConditionsBrokenListenerWinsOverPendingOrder(t *testing.T) {
+	g := NewWithT(t)
+
+	obj := gatewayObject(t,
+		gatewayAPICondition("Accepted", "True", 2, "Accepted", ""),
+		gatewayAPICondition("Programmed", "True", 2, "Programmed", ""),
+	)
+	setListeners(t, obj,
+		listenerStatus("pending-one"),
+		listenerStatus("broken", gatewayAPICondition("Programmed", "False", 2, "Invalid", "secret not found")),
+	)
+
+	conds := GatewayConditions(obj)
+	degraded := conditionByType(conds, hyperfleetv1alpha1.ConditionDegraded)
+	g.Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(degraded.Reason).To(Equal(hyperfleetv1alpha1.ReasonGatewayInvalid))
+	g.Expect(degraded.Message).To(ContainSubstring("listener broken is not programmed"))
+}
+
 // Stale True conditions observed against a previous generation must not
 // decide the verdict: pending, not healthy. The healthy listener makes this
 // guard the generation checks — with the checks dropped, this reports

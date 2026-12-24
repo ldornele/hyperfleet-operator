@@ -20,10 +20,18 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
 )
+
+func writeBody(t *testing.T, w http.ResponseWriter, body string) {
+	t.Helper()
+	if _, err := w.Write([]byte(body)); err != nil {
+		t.Errorf("write response body: %v", err)
+	}
+}
 
 func discoveryServer(t *testing.T, status int, body string) *httptest.Server {
 	t.Helper()
@@ -33,7 +41,7 @@ func discoveryServer(t *testing.T, status int, body string) *httptest.Server {
 			return
 		}
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
+		writeBody(t, w, body)
 	}))
 	t.Cleanup(server.Close)
 	return server
@@ -54,12 +62,103 @@ func TestCheckIssuerDiscoveryOK(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		_, _ = w.Write([]byte(discoveryDoc(server.URL)))
+		writeBody(t, w, discoveryDoc(server.URL))
 	}))
 	t.Cleanup(server.Close)
 
 	err := CheckIssuerDiscovery(context.Background(), server.URL, nil)
 	g.Expect(err).NotTo(HaveOccurred())
+}
+
+// Guards the URL construction: the issuer's original escaping (e.g. an
+// encoded slash, %2F) must survive into the discovery request.
+func TestCheckIssuerDiscoveryPreservesEscapedPath(t *testing.T) {
+	g := NewWithT(t)
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.RequestURI, "%2F") {
+			http.NotFound(w, r)
+			return
+		}
+		writeBody(t, w, discoveryDoc(server.URL+"/tenant%2Forg"))
+	}))
+	t.Cleanup(server.Close)
+
+	err := CheckIssuerDiscovery(context.Background(), server.URL+"/tenant%2Forg", nil)
+	g.Expect(err).NotTo(HaveOccurred())
+}
+
+// Trailing whitespace after the JSON object is accepted.
+func TestCheckIssuerDiscoveryTrailingWhitespace(t *testing.T) {
+	g := NewWithT(t)
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != discoveryPath {
+			http.NotFound(w, r)
+			return
+		}
+		writeBody(t, w, discoveryDoc(server.URL)+"\n\t ")
+	}))
+	t.Cleanup(server.Close)
+
+	err := CheckIssuerDiscovery(context.Background(), server.URL, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+}
+
+// Non-whitespace content after the JSON object is rejected.
+func TestCheckIssuerDiscoveryTrailingGarbage(t *testing.T) {
+	g := NewWithT(t)
+
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != discoveryPath {
+			http.NotFound(w, r)
+			return
+		}
+		writeBody(t, w, discoveryDoc(server.URL)+`{"extra": true}`)
+	}))
+	t.Cleanup(server.Close)
+
+	err := CheckIssuerDiscovery(context.Background(), server.URL, nil)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("not valid JSON"))
+}
+
+// A body over the size limit is rejected even without Content-Length.
+func TestCheckIssuerDiscoveryBodyTooLarge(t *testing.T) {
+	g := NewWithT(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != discoveryPath {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		// Chunked writes: no Content-Length, limit enforced while reading.
+		pad := strings.Repeat(" ", 1024)
+		for written := 0; written <= maxDiscoveryBody; written += len(pad) {
+			writeBody(t, w, pad)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	err := CheckIssuerDiscovery(context.Background(), server.URL, nil)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("exceeds"))
+}
+
+// An issuer carrying userinfo is rejected without echoing it: error messages
+// and wrapped transport errors echo the URL, so credentials must never reach
+// conditions or logs.
+func TestCheckIssuerDiscoveryUserinfoRejected(t *testing.T) {
+	g := NewWithT(t)
+
+	err := CheckIssuerDiscovery(context.Background(), "https://user:secret@example.com", nil)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("userinfo"))
+	g.Expect(err.Error()).ToNot(ContainSubstring("secret"))
 }
 
 // The story's case: an issuer URL that passes CR validation but serves no

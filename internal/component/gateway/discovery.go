@@ -19,7 +19,9 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -38,6 +40,10 @@ const discoveryPath = "/.well-known/openid-configuration"
 // endpoint must not stall the reconcile loop indefinitely.
 const discoveryTimeout = 10 * time.Second
 
+// maxDiscoveryBody bounds the discovery document while reading (not via
+// Content-Length, which the server controls).
+const maxDiscoveryBody = 1 << 20 // 1 MiB
+
 // CheckIssuerDiscovery fetches the issuer's OIDC discovery document and
 // checks the contract Authorino itself enforces via oidc.NewProvider: the
 // document is reachable, parses as JSON, and its "issuer" matches the
@@ -53,15 +59,20 @@ func CheckIssuerDiscovery(ctx context.Context, issuer string, client *http.Clien
 		client = &http.Client{Timeout: discoveryTimeout}
 	}
 
-	docURL, err := url.Parse(issuer)
+	// The errors below echo the URL, and a parse error quotes its input, so
+	// reject userinfo upfront and never echo the parse error: credentials
+	// must not leak into conditions or logs.
+	parsed, err := url.Parse(issuer)
 	if err != nil {
-		return fmt.Errorf("invalid issuer URL: %w", err)
+		return errors.New("invalid issuer URL")
 	}
-	docURL.Path = docURL.Path + discoveryPath
-	docURL.RawQuery = ""
-	docURL.Fragment = ""
+	if parsed.User != nil {
+		return errors.New("issuer URL must not contain userinfo")
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, docURL.String(), nil)
+	// Concatenation preserves the issuer's escaping exactly (re-encoding via
+	// url.URL would rewrite characters such as %2F).
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, issuer+discoveryPath, nil)
 	if err != nil {
 		return fmt.Errorf("build discovery request for %s: %w", issuer, err)
 	}
@@ -74,6 +85,13 @@ func CheckIssuerDiscovery(ctx context.Context, issuer string, client *http.Clien
 		_ = resp.Body.Close()
 	}()
 
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBody+1))
+	if err != nil {
+		return fmt.Errorf("reading OIDC discovery document for issuer %s: %w", issuer, err)
+	}
+	if len(body) > maxDiscoveryBody {
+		return fmt.Errorf("OIDC discovery document for issuer %s exceeds %d bytes", issuer, maxDiscoveryBody)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("OIDC discovery for issuer %s returned HTTP %d", issuer, resp.StatusCode)
 	}
@@ -81,7 +99,9 @@ func CheckIssuerDiscovery(ctx context.Context, issuer string, client *http.Clien
 	var doc struct {
 		Issuer string `json:"issuer"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+	// Unmarshal (unlike a Decoder) rejects trailing garbage while accepting
+	// trailing whitespace.
+	if err := json.Unmarshal(body, &doc); err != nil {
 		return fmt.Errorf("OIDC discovery document for issuer %s is not valid JSON: %w", issuer, err)
 	}
 	if doc.Issuer != issuer {
